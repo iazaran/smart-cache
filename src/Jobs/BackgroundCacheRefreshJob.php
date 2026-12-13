@@ -213,17 +213,8 @@ class BackgroundCacheRefreshJob implements ShouldQueue
             return $instance();
         }
 
-        // If it's a callable array [Class, method]
-        if (\is_array($callback) && \count($callback) === 2) {
-            [$class, $method] = $callback;
-            if (\is_string($class)) {
-                $instance = app($class);
-                return $instance->$method();
-            }
-            return $callback();
-        }
-
-        // If it's already a closure (shouldn't happen in queue, but handle it)
+        // This includes [Class::class, 'staticMethod']. Invoking it directly
+        // works even when the class has a private constructor.
         if (\is_callable($callback)) {
             return $callback();
         }

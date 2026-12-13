@@ -5,6 +5,23 @@ All notable changes to the `iazaran/smart-cache` package will be documented in t
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.17.2] - 2026-12-13
+
+This patch keeps the public contract, configuration defaults and stored formats unchanged. Versions 1.17.1 and 1.17.2 can read each other's entries.
+
+### Security
+- **Encrypted writes.** If the built-in encryption strategy selects a key and encryption fails, the write now throws the original exception even with fallback enabled. Earlier releases could store the value unencrypted. Upgrade all writers, including queue workers. If you saw encryption failures, invalidate and regenerate the affected keys after upgrading. Existing entries are unchanged.
+- **Composer dependencies.** Updated the repository lockfile to Carbon 3.15.2 for [GHSA-2v85-79j8-g549](https://github.com/advisories/GHSA-2v85-79j8-g549) and [GHSA-5m4p-gmwq-gpww](https://github.com/advisories/GHSA-5m4p-gmwq-gpww). Updated Laravel to 13.46.0, Guzzle to 8.7.0 and CommonMark to 2.10.12 for additional Composer advisories. Guzzle's new minimum version of `guzzlehttp/psr7` is 3.6.1.
+- **Application upgrades.** Composer uses the application's own lockfile. Run `composer audit --locked` in the application and update `nesbot/carbon` to 3.15.2 or later. Laravel 8–10 require Carbon 2, so those applications need a framework upgrade to use this fix.
+
+### Fixed
+- **Deduplication and memoization.** Before skipping a duplicate write, `put()` checks the stored value against its hash. A stale hash left by another writer could cause the wrong value to survive. A skipped write now clears earlier memoized hits and misses for that key. With native memoization, SmartCache reads that key directly from the store for the lifetime of the memo layer.
+- **Invalidation across workers.** `getManagedKeys()` reads the shared index on each call and includes pending local changes. Pattern and model invalidation now find keys another worker has added since the first lookup. Dashboard counts use the same snapshot as the results.
+- **Scoped tags.** With `tags.scoped` enabled, cache calls inside value, TTL and condition callbacks no longer inherit or consume the outer tags.
+- **Rejected writes.** A rejected `put()` no longer records a successful write or emits `KeyWritten`. A rejected `flexible()` refresh leaves the previous value stale so the next request can retry. Failed cold fills in `asyncSwr()` and `rememberWithStampedeProtection()` no longer create freshness records.
+- **Chunk cleanup.** If the store refuses to delete an entry, its chunks and metadata remain available. A failed chunk deletion stays registered for cleanup, including when a store rejects the main entry of a write without expiry and the rollback cannot remove all its chunks.
+- **Queued refreshes.** Jobs invoke `[Class::class, 'staticMethod']` directly, including when the class has a private constructor.
+
 ## [1.17.1] - 2026-11-26
 
 A patch release: PHP 8.6 support and fixes from an audit of 1.17.0. Nothing in it requires a code or configuration change. The `SmartCache` contract, the config, and the stored formats are unchanged, so 1.17.0 and 1.17.1 servers read each other's entries during a rolling deploy.
@@ -510,6 +527,7 @@ This release answers three community requests (tag-driven flushing of chunked da
 ### Added
 - Initial package scaffolding and base logic commit.
 
+[1.17.2]: https://github.com/iazaran/smart-cache/compare/1.17.1...1.17.2
 [1.17.1]: https://github.com/iazaran/smart-cache/compare/1.17.0...1.17.1
 [1.17.0]: https://github.com/iazaran/smart-cache/compare/1.16.0...1.17.0
 [1.16.0]: https://github.com/iazaran/smart-cache/compare/1.15.0...1.16.0

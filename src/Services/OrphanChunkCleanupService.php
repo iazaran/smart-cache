@@ -184,16 +184,20 @@ class OrphanChunkCleanupService
             $mainKey = (string) $mainKey;
             $registered = $this->stringList(\is_array($data) ? ($data['chunk_keys'] ?? []) : []);
             $referenced = $this->referencedChunkKeys($this->cache->get($mainKey));
-            $removed = \array_values(\array_diff($registered, $referenced));
+            $removed = [];
 
-            foreach ($removed as $chunkKey) {
+            foreach (\array_diff($registered, $referenced) as $chunkKey) {
                 if ($this->cache->forget($chunkKey)) {
                     $cleanedChunks++;
+                } elseif ($this->cache->has($chunkKey)) {
+                    // The store rejected the delete. Retain it for the next pass.
+                    continue;
                 }
+                $removed[] = $chunkKey;
             }
 
             if ($referenced === []) {
-                // Main key is gone, or no longer chunked: nothing left to track
+                // Main key is gone or no longer chunked.
                 $orphanedMainKeys++;
             }
 

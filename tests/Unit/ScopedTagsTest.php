@@ -185,4 +185,43 @@ class ScopedTagsTest extends TestCase
         $this->assertFalse($this->smartCache->has('report'));
         $this->assertSame('settings', $this->smartCache->get('settings'));
     }
+
+    public function test_nested_remember_on_the_same_instance_does_not_inherit_the_outer_tag(): void
+    {
+        $this->smartCache->tags('reports')->remember('report', 60, function () {
+            return $this->smartCache->remember('settings', 60, fn () => 'settings');
+        });
+
+        $this->smartCache->flushTags('reports');
+
+        $this->assertFalse($this->smartCache->has('report'));
+        $this->assertSame('settings', $this->smartCache->get('settings'));
+    }
+
+    public function test_a_cache_lookup_in_a_ttl_callback_preserves_the_outer_tag(): void
+    {
+        $this->smartCache->put('duration', 60, 600);
+        $ttl = fn ($value) => $this->smartCache->get('duration');
+        $this->smartCache->tags('reports')->remember('normal', $ttl, fn () => 'one');
+        $this->smartCache->tags('reports')->rememberWithLock('locked', $ttl, fn () => 'two');
+        $this->smartCache->tags('reports')->rememberIf('conditional', $ttl, fn () => 'three', fn () => true);
+
+        $this->smartCache->flushTags('reports');
+
+        $this->assertFalse($this->smartCache->has('normal'));
+        $this->assertFalse($this->smartCache->has('locked'));
+        $this->assertFalse($this->smartCache->has('conditional'));
+        $this->assertSame(60, $this->smartCache->get('duration'));
+    }
+
+    public function test_a_cache_lookup_in_the_remember_if_condition_preserves_the_outer_tag(): void
+    {
+        $this->smartCache->put('enabled', true, 600);
+        $this->smartCache->tags('reports')->rememberIf('report', 60, fn () => 'one', fn () => $this->smartCache->get('enabled'));
+
+        $this->smartCache->flushTags('reports');
+
+        $this->assertFalse($this->smartCache->has('report'));
+        $this->assertTrue($this->smartCache->get('enabled'));
+    }
 }
