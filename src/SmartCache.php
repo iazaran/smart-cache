@@ -1114,26 +1114,32 @@ class SmartCache implements SmartCacheContract, Repository
         $raw = $this->storeRepository()->get($key);
         $result = (bool) $this->cache->forget($key);
 
-        // A store may return false for a failed delete or a missing key.
-        // Keep a live entry's chunks and metadata intact so it can be retried.
-        if (!$result && $raw !== null && $this->storeRepository()->has($key)) {
+        // A Laravel KeyForgotten listener can already have replaced the
+        // entry. DynamoDB reads are eventually consistent, so trust a
+        // successful deletion there instead of reading back stale data.
+        $current = $result && $this->driver === 'dynamodb' ? null : $this->storeRepository()->get($key);
+        if (!$result && $current !== null) {
             return false;
         }
 
-        // Clean up SWR/stampede metadata (consistent format)
-        $this->storeRepository()->forget("_sc_meta:{$key}");
-
-        // Clean up Cache DNA hash
-        if ($this->deduplicationEnabled) {
-            $this->storeRepository()->forget("_sc_dna:{$key}");
+        // Chunk keys are unique to a write. Seeing the deleted version again
+        // on a lagging replica is not evidence of a replacement.
+        $chunkKeys = static::chunkKeysOf($raw);
+        $currentChunks = static::chunkKeysOf($current);
+        if ($chunkKeys !== [] && $chunkKeys === $currentChunks) {
+            $current = null;
+            $currentChunks = [];
         }
 
-        // Remove from tracked keys
-        $this->untrackKey($key);
+        if ($current === null) {
+            $this->storeRepository()->forget("_sc_meta:{$key}");
+            $this->invalidateDnaRecord($key);
+            $this->untrackKey($key);
+        }
 
-        $chunkKeys = static::chunkKeysOf($raw);
         if ($chunkKeys !== []) {
-            $this->updateChunkRegistry($key, [], $this->forgetChunkKeys($chunkKeys));
+            $deleted = $this->forgetChunkKeys(\array_diff($chunkKeys, $currentChunks));
+            $this->updateChunkRegistry($key, [], $deleted);
         }
 
         // Dispatch event
@@ -2344,7 +2350,9 @@ class SmartCache implements SmartCacheContract, Repository
         }
 
         $maxTracked = (int) $this->config->get('smart-cache.managed_keys.max_tracked', 0);
-        if ($maxTracked > 0 && \count($merged) > $maxTracked) {
+        // Reasserting an existing key alone does not change the index size.
+        // As on persistence, only enforce the cap when the index is dirty.
+        if ($this->managedKeysDirty && $maxTracked > 0 && \count($merged) > $maxTracked) {
             $merged = \array_slice($merged, -$maxTracked, null, true);
         }
 
@@ -2898,12 +2906,25 @@ class SmartCache implements SmartCacheContract, Repository
      */
     public function refreshAsync(string $key, callable|string $callback, ?int $ttl = null, ?string $queue = null): void
     {
+        $this->dispatchRefresh($key, $callback, $ttl, $queue);
+    }
+
+    private function dispatchRefresh(
+        string $key,
+        callable|string $callback,
+        ?int $ttl,
+        ?string $queue,
+        ?array $staleWindow = null
+    ): void
+    {
         // The queue worker has no active namespace, so the job carries it along.
         $this->markActiveTagsUsed();
         $tags = $this->scopedTags ? $this->takeActiveTags($this->applyNamespace($key)) : $this->activeTags;
         // It also carries the store, so store('redis')->refreshAsync() refreshes
         // the redis entry rather than the default store's.
-        $job = new BackgroundCacheRefreshJob($key, $callback, $ttl, $tags, $this->activeNamespace, $this->storeName);
+        $job = new BackgroundCacheRefreshJob(
+            $key, $callback, $ttl, $tags, $this->activeNamespace, $this->storeName, $staleWindow
+        );
 
         if ($queue !== null) {
             $job->onQueue($queue);
@@ -2950,15 +2971,28 @@ class SmartCache implements SmartCacheContract, Repository
                     // Restart the freshness window first so the requests that arrive
                     // before the job finishes keep serving stale instead of each
                     // queueing another refresh job.
-                    $this->storeRepository()->put("_sc_meta:{$namespacedKey}", ['created_at' => $now, 'stored_at' => $now], $staleTtl);
+                    // A timestamp alone cannot distinguish two attempts in the
+                    // same second. Only the job that owns this window can undo it.
+                    $refreshId = \bin2hex(\random_bytes(8));
+                    $metaKey = "_sc_meta:{$namespacedKey}";
+                    $this->storeRepository()->put($metaKey, [
+                        'created_at' => $now,
+                        'stored_at' => $now,
+                        'refresh_id' => $refreshId,
+                    ], $staleTtl);
 
                     // Value is stale, queue background refresh
                     try {
-                        $this->refreshAsync($key, $callback, $staleTtl, $queue);
+                        $this->dispatchRefresh($key, $callback, $staleTtl, $queue, [
+                            'refresh_id' => $refreshId,
+                            'created_at' => (int) $metadata['created_at'],
+                            'stored_at' => (int) ($metadata['stored_at'] ?? $metadata['created_at']),
+                        ]);
                     } catch (\Throwable $e) {
-                        // Nothing was queued: put the stale timestamp back so the
-                        // next request retries instead of waiting out $ttl.
-                        $this->storeRepository()->put("_sc_meta:{$namespacedKey}", $metadata, $staleTtl);
+                        // Dispatch failed or an inline job threw.
+                        if (($this->storeRepository()->get($metaKey)['refresh_id'] ?? null) === $refreshId) {
+                            $this->storeRepository()->put($metaKey, $metadata, $staleTtl);
+                        }
 
                         throw $e;
                     }
@@ -3204,7 +3238,8 @@ class SmartCache implements SmartCacheContract, Repository
         $this->markActiveTagsUsed();
         $tags = \is_array($tags) ? $tags : [$tags];
 
-        $this->batchManagedKeyChanges(function () use ($tags, $source): void {
+        return $this->batchManagedKeyChanges(function () use ($tags, $source): bool {
+            $success = true;
             foreach ($tags as $tag) {
                 $tag = static::normalizeKey($tag);
 
@@ -3213,24 +3248,30 @@ class SmartCache implements SmartCacheContract, Repository
                 // to be deleted below.
                 $tagKeys = $this->readTagKeys($tag);
                 $flushed = 0;
+                $removed = [];
 
                 foreach ($tagKeys as $key) {
-                    // Use forget method which handles both regular and optimized cache cleanup.
-                    // We don't care about the return value - if the key doesn't exist, that's fine.
-                    if ($this->storeRepository()->has($key)) {
+                    $existed = $this->storeRepository()->has($key);
+                    if (!$this->forgetStoredKey((string) $key) && $this->storeRepository()->has($key)) {
+                        // Keep a live entry tagged so the next flush can retry it.
+                        $success = false;
+                        continue;
+                    }
+
+                    $removed[] = $key;
+                    if ($existed) {
                         $flushed++;
                     }
-                    $this->forgetStoredKey((string) $key);
                 }
 
                 // Remove the flushed keys from the tag rather than deleting the whole
                 // entry, so a key another process tagged meanwhile stays tagged.
-                $this->mutateTagKeys($tag, static fn (array $keys): array => \array_values(\array_diff($keys, $tagKeys)));
+                $this->mutateTagKeys($tag, static fn (array $keys): array => \array_values(\array_diff($keys, $removed)));
                 $this->dispatchTagFlushed($tag, $flushed, $source);
             }
-        });
 
-        return true; // Always return true since we handle missing keys gracefully
+            return $success;
+        });
     }
 
     /**

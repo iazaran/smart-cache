@@ -59,6 +59,9 @@ class BackgroundCacheRefreshJob implements ShouldQueue
      */
     protected ?string $storeName = null;
 
+    /** @var array{refresh_id: string, created_at: int, stored_at: int}|null Absent on standalone and older jobs. */
+    protected ?array $staleWindow = null;
+
     /**
      * The number of times the job may be attempted.
      *
@@ -82,6 +85,7 @@ class BackgroundCacheRefreshJob implements ShouldQueue
      * @param array $tags
      * @param string|null $namespace Namespace to write the key under
      * @param string|null $storeName Cache store to write the key to; null for the default store
+     * @param array{refresh_id: string, created_at: int, stored_at: int}|null $staleWindow Previous SWR timestamps and the dispatch identifier
      */
     public function __construct(
         string $key,
@@ -89,7 +93,8 @@ class BackgroundCacheRefreshJob implements ShouldQueue
         ?int $ttl = null,
         array $tags = [],
         ?string $namespace = null,
-        ?string $storeName = null
+        ?string $storeName = null,
+        ?array $staleWindow = null
     ) {
         // Closures cannot be safely serialized by Laravel's queue drivers,
         // so reject them early with a clear, actionable error rather than
@@ -108,6 +113,7 @@ class BackgroundCacheRefreshJob implements ShouldQueue
         $this->tags = $tags;
         $this->namespace = $namespace;
         $this->storeName = $storeName;
+        $this->staleWindow = $staleWindow;
     }
 
     /**
@@ -124,7 +130,7 @@ class BackgroundCacheRefreshJob implements ShouldQueue
             // earlier job left active on the worker.
             $this->inNamespace(fn () => $this->storeValue($this->resolveCallback()));
         } catch (\Throwable $e) {
-            // Log the error but don't fail the job if it's a transient issue
+            // Allow the queue to retry exceptions before reopening the window.
             \Illuminate\Support\Facades\Log::warning("Background cache refresh failed for key '{$this->key}': " . $e->getMessage());
             throw $e;
         }
@@ -144,11 +150,40 @@ class BackgroundCacheRefreshJob implements ShouldQueue
             ? SmartCache::store($this->storeName)
             : SmartCache::getFacadeRoot();
 
-        if (!empty($this->tags)) {
-            $cache->tags($this->tags)->put($this->key, $value, $this->ttl);
-        } else {
-            $cache->put($this->key, $value, $this->ttl);
+        $stored = !empty($this->tags)
+            ? $cache->tags($this->tags)->put($this->key, $value, $this->ttl)
+            : $cache->put($this->key, $value, $this->ttl);
+
+        if (!$stored) {
+            // A rejected write does not throw, even on the sync queue.
+            $this->restoreStaleWindow();
         }
+    }
+
+    /** Laravel calls this when the job has exhausted its retries. */
+    public function failed(?\Throwable $exception): void
+    {
+        $this->restoreStaleWindow();
+    }
+
+    private function restoreStaleWindow(): void
+    {
+        if ($this->staleWindow === null) {
+            return;
+        }
+
+        $repository = SmartCache::repository($this->storeName);
+        $key = $this->namespace === null ? $this->key : "{$this->namespace}:{$this->key}";
+        $metaKey = "_sc_meta:{$key}";
+        $current = $repository->get($metaKey);
+        if (($current['refresh_id'] ?? null) !== $this->staleWindow['refresh_id']) {
+            return;
+        }
+
+        $repository->put($metaKey, [
+            'created_at' => $this->staleWindow['created_at'],
+            'stored_at' => $this->staleWindow['stored_at'],
+        ], $this->ttl);
     }
 
     /**

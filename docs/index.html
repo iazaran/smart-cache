@@ -2216,6 +2216,8 @@ SmartCache::asyncSwr('key', RefreshExpensiveValue::class, 300, 900, 'cache-refre
                         <code>refreshAsync()</code> and <code>asyncSwr()</code> reject Closures because Laravel queue drivers cannot serialize them safely. Ensure a queue worker is running for the selected queue.
                     </div>
 
+                    <p>Since 1.17.2, a rejected write or a terminal queue failure lets the next request retry an <code>asyncSwr()</code> refresh. The job checks the refresh identifier in the original store and namespace before restoring the stale timestamps. Standalone <code>refreshAsync()</code> jobs leave freshness timestamps alone.</p>
+
                     <h2>🧠 Cost-Aware Caching</h2>
                     <p>Inspired by the GreedyDual-Size algorithm, every <code>remember()</code> call automatically tracks regeneration cost, access frequency, and data size to compute a value score — letting you make data-driven eviction decisions.</p>
 
@@ -2803,7 +2805,7 @@ SmartCache::tags('products')->flush(); // only the products entries</code></pre>
                     <div class="method">
                         <div class="method-name">SmartCache::flushTags()</div>
                         <div class="method-signature">SmartCache::flushTags(string|array $tags, string $source = 'manual'): bool</div>
-                        <p>Flush all cache entries associated with given tags. Tag metadata is pruned lazily when tags are read, so expired entries do not build up indefinitely in rarely flushed tags.</p>
+                        <p>Flush all cache entries associated with the given tags. Since 1.17.2, if the store rejects a deletion and the entry still exists, the method returns <code>false</code> and keeps that key tagged for a retry. Missing entries are removed from the tag index without counting them as flushed.</p>
                         <div class="parameter">
                             <span class="parameter-name">$tags</span> <span class="parameter-type">(string|array)</span> - Tag name(s)
                         </div>
@@ -3583,7 +3585,7 @@ $schedule->command('smart-cache:cleanup-chunks')->daily();</code></pre>
                     <p>SmartCache ships with automated coverage for the Laravel-compatible API surface, optimization strategies, SWR patterns, invalidation, memoization, dashboard command execution, and large-data recovery behavior.</p>
 
                     <pre><code class="language-bash">composer test
-# 777 tests, 2,810 assertions, 2 skips on PHP 8.4 with Laravel 13 and igbinary
+# 786 tests, 2,846 assertions, 2 skips on PHP 8.4 with Laravel 13 and igbinary
 
 vendor/bin/phpunit tests/Unit/Strategies/ChunkingStrategyTest.php --testdox
 vendor/bin/phpunit tests/Unit/SmartCacheTest.php --filter "missing_chunk|self_healing" --testdox</code></pre>
@@ -3843,7 +3845,7 @@ $value = SmartCache::get('key');</code></pre>
                     </div>
 
                     <h2>Upgrading to 1.17.2</h2>
-                    <p>The public contract, defaults and stored formats are unchanged. Upgrade all writers, including queue workers. If the built-in encryption strategy fails on a matching key, the write now throws. If you encountered encryption errors on an earlier version, invalidate and regenerate the affected keys after upgrading.</p>
+                    <p>The SmartCache contract, defaults and cached value formats are unchanged. Upgrade all writers, including queue workers. The new <code>asyncSwr()</code> retry behavior requires both sides of the queue to run 1.17.2. If the built-in encryption strategy fails on a matching key, the write now throws, including when <code>remember()</code> fills a cache miss. If you encountered encryption errors on an earlier version, invalidate and regenerate the affected keys after upgrading.</p>
                     <p>Run <code>composer audit --locked</code> in your application. The updated SmartCache lockfile only applies to this repository. Both Carbon advisories require <code>nesbot/carbon</code> 3.15.2 or later. Laravel 8–10 require Carbon 2.</p>
 
                     <h2>Upgrading to 1.17.1</h2>

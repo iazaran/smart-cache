@@ -7,9 +7,12 @@ use Illuminate\Cache\Repository;
 use Illuminate\Contracts\Encryption\EncryptException;
 use Illuminate\Contracts\Encryption\Encrypter;
 use Illuminate\Support\Carbon;
+use Illuminate\Support\Facades\Bus;
 use Illuminate\Support\Facades\Event;
 use SmartCache\Contracts\SmartCache as SmartCacheContract;
 use SmartCache\Events\KeyWritten;
+use SmartCache\Events\TagFlushed;
+use SmartCache\Facades\SmartCache as SmartCacheFacade;
 use SmartCache\Jobs\BackgroundCacheRefreshJob;
 use SmartCache\Services\OrphanChunkCleanupService;
 use SmartCache\SmartCache;
@@ -49,6 +52,33 @@ class V1172StaticRefresh
     public static function build(): string
     {
         return 'fresh';
+    }
+}
+
+/** The first read after a successful delete still sees the previous value. */
+class V1172DelayedStore extends ArrayStore
+{
+    private mixed $previous = null;
+
+    public function forget($key)
+    {
+        if ($key === 'rows') {
+            $this->previous = parent::get($key);
+        }
+
+        return parent::forget($key);
+    }
+
+    public function get($key)
+    {
+        if ($key === 'rows' && $this->previous !== null) {
+            $value = $this->previous;
+            $this->previous = null;
+
+            return $value;
+        }
+
+        return parent::get($key);
     }
 }
 
@@ -181,7 +211,19 @@ class V1172FixesTest extends TestCase
         $this->assertFalse($cache->has('second'));
     }
 
-    private function cacheOn(V1172RejectingStore $store): SmartCache
+    public function test_rewriting_an_existing_key_after_lowering_the_cap_does_not_hide_older_keys(): void
+    {
+        $cache = $this->app->make(SmartCacheContract::class);
+        $cache->putMany(['report_old' => 1, 'report_new' => 2], 600);
+        $cache->persistManagedKeys();
+        $this->app['config']->set('smart-cache.managed_keys.max_tracked', 1);
+        $cache->put('report_new', 3, 600);
+
+        $this->assertSame(2, $cache->flushPatterns(['report_*']));
+        $this->assertFalse($cache->has('report_old'));
+    }
+
+    private function cacheOn(ArrayStore $store): SmartCache
     {
         return new SmartCache(new Repository($store), $this->getCacheManager(), $this->app['config']);
     }
@@ -224,6 +266,72 @@ class V1172FixesTest extends TestCase
         $this->assertNull($store->get('_sc_meta:report'));
     }
 
+    private function staleReportOn(V1172RejectingStore $store): SmartCache
+    {
+        $cache = $this->cacheOn($store)->namespace('tenant');
+        SmartCacheFacade::swap($cache);
+        Carbon::setTestNow('2026-01-01 00:00:00');
+        $cache->asyncSwr('report', fn () => 'old', 30, 600);
+        Carbon::setTestNow('2026-01-01 00:01:00');
+
+        return $cache;
+    }
+
+    public function test_rejected_inline_async_swr_refresh_is_retried_on_the_next_request(): void
+    {
+        $this->app['config']->set('queue.default', 'sync');
+        $store = new V1172RejectingStore();
+        $cache = $this->staleReportOn($store);
+        $store->rejectKey = 'tenant:report';
+        $callback = [V1172StaticRefresh::class, 'build'];
+
+        $this->assertSame('old', $cache->asyncSwr('report', $callback, 30, 600));
+        $store->rejectKey = null;
+        $this->assertSame('old', $cache->asyncSwr('report', $callback, 30, 600));
+        $this->assertSame('fresh', $cache->get('report'));
+    }
+
+    public function test_rejected_serialized_refresh_reopens_only_its_own_stale_window(): void
+    {
+        Bus::fake();
+        $store = new V1172RejectingStore();
+        $cache = $this->staleReportOn($store);
+        $callback = [V1172StaticRefresh::class, 'build'];
+        $cache->asyncSwr('report', $callback, 30, 600);
+        $payload = \serialize(Bus::dispatched(BackgroundCacheRefreshJob::class)->first());
+        $cache->withoutNamespace();
+        $store->rejectKey = 'tenant:report';
+        \unserialize($payload)->handle();
+
+        $cache->namespace('tenant')->asyncSwr('report', $callback, 30, 600);
+        Bus::assertDispatchedTimes(BackgroundCacheRefreshJob::class, 2);
+
+        // A late failure of the first job must not rewind the second attempt,
+        // even when both were dispatched in the same second.
+        \unserialize($payload)->handle();
+        $cache->asyncSwr('report', $callback, 30, 600);
+        Bus::assertDispatchedTimes(BackgroundCacheRefreshJob::class, 2);
+    }
+
+    public function test_terminal_queue_failure_reopens_the_stale_window_in_the_original_store(): void
+    {
+        Bus::fake();
+        $this->app['config']->set('cache.stores.second', ['driver' => 'array']);
+        $cache = $this->app->make(SmartCacheContract::class)->store('second')->namespace('tenant');
+        Carbon::setTestNow('2026-01-01 00:00:00');
+        $cache->asyncSwr('report', fn () => 'old', 30, 600);
+        Carbon::setTestNow('2026-01-01 00:01:00');
+        $callback = [V1172StaticRefresh::class, 'build'];
+        $cache->asyncSwr('report', $callback, 30, 600);
+        $job = \unserialize(\serialize(Bus::dispatched(BackgroundCacheRefreshJob::class)->first()));
+        // Laravel calls failed() on a fresh copy of the job after its last retry.
+        $job->failed(new \RuntimeException('Queue attempts exhausted'));
+
+        $cache->asyncSwr('report', $callback, 30, 600);
+        Bus::assertDispatchedTimes(BackgroundCacheRefreshJob::class, 2);
+        $this->assertNull($this->getCacheStore()->get('_sc_meta:tenant:report'));
+    }
+
     public function test_rejected_stampede_protected_fill_does_not_create_a_freshness_record(): void
     {
         $store = new V1172RejectingStore();
@@ -256,6 +364,98 @@ class V1172FixesTest extends TestCase
         $store->rejectDelete = null;
         $this->assertTrue($cache->forget('rows'));
         $this->assertNull($store->get(OrphanChunkCleanupService::REGISTRY_KEY));
+    }
+
+    public function test_a_tag_flush_can_retry_rejected_deletes_without_counting_them_as_flushed(): void
+    {
+        $this->app['config']->set('smart-cache.events.enabled', true);
+        Event::fake([TagFlushed::class]);
+        $store = new V1172RejectingStore();
+        $cache = $this->cacheOn($store)->addStrategy(new ChunkingStrategy(10, 5));
+        $cache->tags('reports')->forever('rows', \range(1, 12));
+        $cache->tags('reports')->put('summary', 'ready', 60);
+        $store->rejectDelete = 'rows';
+
+        $this->assertFalse($cache->tags('reports')->flush());
+        $this->assertSame(\range(1, 12), $cache->get('rows'));
+        $this->assertFalse($cache->has('summary'));
+        Event::assertDispatched(TagFlushed::class, fn ($event) => $event->keyCount === 1);
+
+        $store->rejectDelete = null;
+        $this->assertTrue($cache->flushTags('reports'));
+        $this->assertFalse($cache->has('rows'));
+    }
+
+    public function test_clear_managed_keeps_a_rejected_delete_in_the_shared_index(): void
+    {
+        $store = new V1172RejectingStore();
+        $cache = $this->cacheOn($store);
+        $cache->putMany(['rows' => 'retry', 'summary' => 'remove'], 600);
+        $store->rejectDelete = 'rows';
+
+        $this->assertFalse($cache->clearManaged());
+        $this->assertSame(['rows'], $this->cacheOn($store)->getManagedKeys());
+        $store->rejectDelete = null;
+        $this->assertTrue($this->cacheOn($store)->clearManaged());
+        $this->assertFalse($cache->has('rows'));
+    }
+
+    public function test_forget_preserves_a_replacement_written_by_a_laravel_listener(): void
+    {
+        $cache = $this->deduplicatingCache();
+        $cache->put('report', 'old', 600);
+        $cache->persistManagedKeys();
+        Event::listen(\Illuminate\Cache\Events\KeyForgotten::class, function ($event) use ($cache): void {
+            if ($event->key === 'report') {
+                $cache->swr('report', fn () => 'replacement', 60, 600);
+            }
+        });
+
+        $this->assertTrue($cache->forget('report'));
+        $cache->persistManagedKeys();
+        $this->assertSame('replacement', $cache->swr('report', fn () => 'unexpected', 60, 600));
+        $this->assertContains('report', $cache->getManagedKeys());
+    }
+
+    public function test_a_stale_read_after_delete_does_not_leave_forever_chunks_or_metadata_behind(): void
+    {
+        $this->app['config']->set('smart-cache.deduplication.enabled', true);
+        $store = new V1172DelayedStore();
+        $cache = $this->cacheOn($store)->addStrategy(new ChunkingStrategy(10, 5));
+        $cache->put('rows', \range(1, 12));
+        $cache->persistManagedKeys();
+        $store->forever('_sc_meta:rows', ['created_at' => 1]);
+        $chunks = $store->get('rows')['chunk_keys'];
+
+        $this->assertTrue($cache->forget('rows'));
+        $cache->persistManagedKeys();
+        foreach ($chunks as $chunk) {
+            $this->assertNull($store->get($chunk));
+        }
+        $this->assertNull($store->get('_sc_meta:rows'));
+        $this->assertNull($store->get('_sc_dna:rows'));
+        $this->assertNull($store->get(OrphanChunkCleanupService::REGISTRY_KEY));
+        $this->assertSame([], $this->cacheOn($store)->getManagedKeys());
+    }
+
+    public function test_deleting_one_chunked_version_keeps_the_replacements_registry_entry(): void
+    {
+        $cache = $this->deduplicatingCache()->addStrategy(new ChunkingStrategy(10, 5));
+        $cache->forever('rows', \range(1, 12));
+        $original = $this->getCacheStore()->get('rows')['chunk_keys'];
+        Event::listen(\Illuminate\Cache\Events\KeyForgotten::class, function ($event) use ($cache): void {
+            if ($event->key === 'rows') {
+                $cache->forever('rows', \range(21, 32));
+            }
+        });
+
+        $this->assertTrue($cache->forget('rows'));
+        $registry = $this->getCacheStore()->get(OrphanChunkCleanupService::REGISTRY_KEY);
+        $this->assertSame($this->getCacheStore()->get('rows')['chunk_keys'], $registry['rows']['chunk_keys']);
+        $this->assertSame(\range(21, 32), $cache->get('rows'));
+        foreach ($original as $chunk) {
+            $this->assertNull($this->getCacheStore()->get($chunk));
+        }
     }
 
     public function test_failed_chunk_deletes_remain_registered_until_cleanup_can_remove_them(): void
