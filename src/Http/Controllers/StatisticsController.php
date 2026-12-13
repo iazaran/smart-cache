@@ -40,13 +40,14 @@ class StatisticsController extends Controller
         $this->ensureDashboardEnabled();
 
         $cache = SmartCache::getFacadeRoot();
-        
+        $statistics = $cache->getStatistics();
+
         return response()->json([
             'success' => true,
             'data' => [
-                'statistics' => $cache->getStatistics(),
+                'statistics' => $statistics,
                 'performance' => $cache->getPerformanceMetrics(),
-                'managed_keys_count' => \count($cache->getManagedKeys()),
+                'managed_keys_count' => $statistics['managed_keys_count'] ?? \count($cache->getManagedKeys()),
                 'circuit_breaker' => $cache->getCircuitBreakerStats(),
             ],
         ]);
@@ -78,13 +79,13 @@ class StatisticsController extends Controller
     {
         $this->ensureDashboardEnabled();
 
-        $cache = SmartCache::getFacadeRoot();
-        
+        $keys = SmartCache::getManagedKeys();
+
         return response()->json([
             'success' => true,
             'data' => [
-                'keys' => $cache->getManagedKeys(),
-                'count' => \count($cache->getManagedKeys()),
+                'keys' => $keys,
+                'count' => \count($keys),
             ],
         ]);
     }

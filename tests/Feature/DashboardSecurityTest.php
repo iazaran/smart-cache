@@ -2,6 +2,8 @@
 
 namespace SmartCache\Tests\Feature;
 
+use Illuminate\Cache\Events\CacheHit;
+use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Route;
 use SmartCache\Http\Controllers\StatisticsController;
 use SmartCache\Services\CircuitBreaker;
@@ -30,6 +32,27 @@ class DashboardSecurityTest extends TestCase
         $this->getJson('/smart-cache/health')->assertOk()->assertJsonPath('success', true);
         $this->getJson('/smart-cache/keys')->assertOk()->assertJsonPath('success', true);
         $this->getJson('/smart-cache/commands')->assertOk()->assertJsonPath('success', true);
+    }
+
+    public function test_dashboard_counts_match_the_reported_keys_even_when_the_index_changes(): void
+    {
+        $store = $this->getCacheStore();
+        $store->forever('_sc_managed_keys', ['first']);
+        Event::listen(CacheHit::class, function (CacheHit $hit) use ($store): void {
+            // Another worker adds a key just after this request reads the index.
+            if ($hit->key === '_sc_managed_keys') {
+                $store->forever('_sc_managed_keys', ['first', 'second']);
+            }
+        });
+
+        $this->getJson('/smart-cache/keys')->assertOk()
+            ->assertJsonPath('data.keys', ['first'])
+            ->assertJsonPath('data.count', 1);
+
+        $store->forever('_sc_managed_keys', ['first']);
+        $this->getJson('/smart-cache/statistics')->assertOk()
+            ->assertJsonPath('data.statistics.managed_keys_count', 1)
+            ->assertJsonPath('data.managed_keys_count', 1);
     }
 
     public function test_endpoints_404_when_the_dashboard_is_disabled_but_routes_are_still_registered(): void

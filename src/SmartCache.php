@@ -23,6 +23,7 @@ use SmartCache\Services\OrphanChunkCleanupService;
 use SmartCache\Services\CircuitBreaker;
 use SmartCache\Services\RateLimiter;
 use SmartCache\Jobs\BackgroundCacheRefreshJob;
+use SmartCache\Strategies\EncryptionStrategy;
 use SmartCache\Traits\HasLocks;
 use SmartCache\Traits\DispatchesCacheEvents;
 
@@ -209,9 +210,9 @@ class SmartCache implements SmartCacheContract, Repository
     private ?Repository $storeRepository = null;
 
     /**
-     * Keys that add() wrote to the store beneath a native memo layer, per
-     * layer. Laravel's memoized store cannot forget a single key, so a miss it
-     * remembered before the add() would keep hiding the new value; these keys
+     * Keys that bypassed a native memo layer, for example on add() or a
+     * deduplicated put(). Laravel's memoized store cannot forget a single key,
+     * so an earlier hit or miss could keep hiding the new value. These keys
      * are read from the store instead for as long as the layer lives. Shared
      * by every SmartCache instance on the same layer, and released with it.
      *
@@ -556,20 +557,9 @@ class SmartCache implements SmartCacheContract, Repository
      */
     private function resolveDefault(mixed $default): mixed
     {
-        if (!$default instanceof \Closure) {
-            return $default;
-        }
-
-        $tags = $this->activeTags;
-        $scope = $this->activeTagsScope;
-        $this->clearActiveTags();
-
-        try {
-            return $default();
-        } finally {
-            $this->activeTags = $tags;
-            $this->activeTagsScope = $scope;
-        }
+        return $default instanceof \Closure
+            ? $this->callKeepingActiveTags($default, scopedOnly: false)
+            : $default;
     }
 
     /**
@@ -804,8 +794,16 @@ class SmartCache implements SmartCacheContract, Repository
             if ($newHash !== null
                 && static::chunkKeysOf($optimizedValue) === []
                 && $this->canSkipDuplicateWrite($dnaRecord, $newHash, $requestedExpiry)
-                && $this->storeRepository()->has($key)
+                && $this->storedContentMatches($key, $newHash)
             ) {
+                // A skipped put() must still supersede a memoized hit or miss.
+                // Laravel's native memo layer cannot forget just one key.
+                if ($this->storeRepository !== null) {
+                    $this->readFromStoreFromNowOn($key);
+                } else {
+                    $this->forgetMemoized($key);
+                }
+
                 // Content unchanged — record a deduplicated write metric and return early
                 if ($this->enablePerformanceMonitoring) {
                     $this->recordPerformanceMetric('cache_write_dedup', $key, $startTime);
@@ -822,10 +820,14 @@ class SmartCache implements SmartCacheContract, Repository
             fn (): bool => (bool) $this->cache->put($key, $optimizedValue, $ttl)
         );
 
+        if (!$result) {
+            return false;
+        }
+
         // Persist content hash for future deduplication
-        if ($this->deduplicationEnabled && $result && $newHash === null) {
+        if ($this->deduplicationEnabled && $newHash === null) {
             $this->invalidateDnaRecord($key);
-        } elseif ($this->deduplicationEnabled && $result) {
+        } elseif ($this->deduplicationEnabled) {
             $hashTtl = \is_int($ttl) && $ttl > 0 ? $ttl : 86400;
             // 'e' stays false when the TTL shape could not be resolved, which keeps
             // canSkipDuplicateWrite() from ever skipping against this record.
@@ -852,7 +854,7 @@ class SmartCache implements SmartCacheContract, Repository
         // Set last, so a write made by a KeyWritten listener cannot replace it.
         $this->lastWrittenSize = $originalSize;
 
-        return $result;
+        return true;
     }
 
     /**
@@ -918,13 +920,15 @@ class SmartCache implements SmartCacheContract, Repository
         }
 
         if (!$result) {
-            $this->forgetChunkKeys($newChunks);
+            $deleted = $this->forgetChunkKeys($newChunks);
+            if ($forever && \count($deleted) < \count($newChunks)) {
+                $this->updateChunkRegistry($key, \array_values(\array_diff($newChunks, $deleted)), []);
+            }
 
             return false;
         }
 
-        $deletedChunks = \array_values(\array_diff($replacedChunks, $newChunks));
-        $this->forgetChunkKeys($deletedChunks);
+        $deletedChunks = $this->forgetChunkKeys(\array_diff($replacedChunks, $newChunks));
 
         // Chunks stored without expiry are registered for cleanupOrphanChunks();
         // chunks with a TTL expire on their own.
@@ -934,21 +938,26 @@ class SmartCache implements SmartCacheContract, Repository
     }
 
     /**
-     * Delete chunk keys, best-effort: a failure leaves a chunk that expires with
-     * its TTL or that cleanupOrphanChunks() removes, never a broken entry.
+     * Only unregister chunks that are gone. A failed delete of a chunk
+     * stored without expiry must stay visible to cleanupOrphanChunks().
      *
      * @param array<int, string> $chunkKeys
-     * @return void
+     * @return array<int, string> Deleted or already missing chunks
      */
-    private function forgetChunkKeys(array $chunkKeys): void
+    private function forgetChunkKeys(array $chunkKeys): array
     {
+        $deleted = [];
         foreach ($chunkKeys as $chunkKey) {
             try {
-                $this->cache->forget($chunkKey);
+                if ($this->cache->forget($chunkKey) || !$this->storeRepository()->has($chunkKey)) {
+                    $deleted[] = $chunkKey;
+                }
             } catch (\Throwable $e) {
-                // Best-effort cleanup.
+                // Leave it for cleanup or expiry.
             }
         }
+
+        return $deleted;
     }
 
     /**
@@ -1035,7 +1044,7 @@ class SmartCache implements SmartCacheContract, Repository
 
     /**
      * The repository a read of this key goes to: the memo layer, or the store
-     * for a key add() wrote past a native memo layer.
+     * for a key that bypassed a native memo layer.
      *
      * @param string $namespacedKey
      * @return Repository
@@ -1063,10 +1072,8 @@ class SmartCache implements SmartCacheContract, Repository
     private function readFromStoreFromNowOn(string $namespacedKey): void
     {
         self::$storeReadKeys ??= new \WeakMap();
-
-        $keys = self::$storeReadKeys->offsetExists($this->cache) ? self::$storeReadKeys[$this->cache] : [];
-        $keys[$namespacedKey] = true;
-        self::$storeReadKeys[$this->cache] = $keys;
+        self::$storeReadKeys[$this->cache] ??= [];
+        self::$storeReadKeys[$this->cache][$namespacedKey] = true;
     }
 
     /**
@@ -1104,24 +1111,35 @@ class SmartCache implements SmartCacheContract, Repository
      */
     private function forgetNamespacedKey(string $key): bool
     {
-        $chunkKeys = static::chunkKeysOf($this->storeRepository()->get($key));
-
-        // Clean up SWR/stampede metadata (consistent format)
-        $this->storeRepository()->forget("_sc_meta:{$key}");
-
-        // Clean up Cache DNA hash
-        if ($this->deduplicationEnabled) {
-            $this->storeRepository()->forget("_sc_dna:{$key}");
-        }
-
-        // Remove from tracked keys
-        $this->untrackKey($key);
-
+        $raw = $this->storeRepository()->get($key);
         $result = (bool) $this->cache->forget($key);
 
+        // A Laravel KeyForgotten listener can already have replaced the
+        // entry. DynamoDB reads are eventually consistent, so trust a
+        // successful deletion there instead of reading back stale data.
+        $current = $result && $this->driver === 'dynamodb' ? null : $this->storeRepository()->get($key);
+        if (!$result && $current !== null) {
+            return false;
+        }
+
+        // Chunk keys are unique to a write. Seeing the deleted version again
+        // on a lagging replica is not evidence of a replacement.
+        $chunkKeys = static::chunkKeysOf($raw);
+        $currentChunks = static::chunkKeysOf($current);
+        if ($chunkKeys !== [] && $chunkKeys === $currentChunks) {
+            $current = null;
+            $currentChunks = [];
+        }
+
+        if ($current === null) {
+            $this->storeRepository()->forget("_sc_meta:{$key}");
+            $this->invalidateDnaRecord($key);
+            $this->untrackKey($key);
+        }
+
         if ($chunkKeys !== []) {
-            $this->forgetChunkKeys($chunkKeys);
-            $this->updateChunkRegistry($key, [], $chunkKeys);
+            $deleted = $this->forgetChunkKeys(\array_diff($chunkKeys, $currentChunks));
+            $this->updateChunkRegistry($key, [], $deleted);
         }
 
         // Dispatch event
@@ -1209,7 +1227,7 @@ class SmartCache implements SmartCacheContract, Repository
         $startTime = $this->costAwareManager !== null ? \microtime(true) : null;
         $value = $this->callKeepingActiveTags($callback);
         $this->lastWrittenSize = null;
-        $this->put($key, $value, $ttl instanceof \Closure ? $ttl($value) : $ttl);
+        $this->put($key, $value, $this->resolveRememberTtl($ttl, $value));
 
         // Record regeneration cost and value size
         if ($this->costAwareManager !== null && $startTime !== null) {
@@ -1632,8 +1650,8 @@ class SmartCache implements SmartCacheContract, Repository
         // Clean up expired keys first
         $this->cleanupExpiredManagedKeys();
 
-        // Get all tracked keys
-        $keys = $this->getManagedKeys();
+        // The index was just refreshed and pruned above.
+        $keys = \array_keys($this->managedKeys);
 
         // Remove the cleared keys from the index once, at the end, as before. A
         // key another process tracked while this ran stays listed, because its
@@ -1841,6 +1859,26 @@ class SmartCache implements SmartCacheContract, Repository
     }
 
     /**
+     * The value and its hash are separate writes. A concurrent writer or a
+     * plain Laravel Cache::put() can leave the hash pointing at old content.
+     * Check the value that Laravel's has() would have read anyway.
+     */
+    private function storedContentMatches(string $key, string $hash): bool
+    {
+        $value = $this->storeRepository()->get($key, static::sentinel());
+        if ($value === static::sentinel()) {
+            return false;
+        }
+
+        try {
+            return $this->contentHash($value) === $hash;
+        } catch (\Throwable $e) {
+            // Non-serializing stores can contain values we cannot hash.
+            return false;
+        }
+    }
+
+    /**
      * Drop the deduplication record for a key.
      *
      * Any write path that changes a value or its expiry without going through
@@ -1983,9 +2021,9 @@ class SmartCache implements SmartCacheContract, Repository
         $startTime = $this->costAwareManager !== null ? \microtime(true) : null;
         $value = $this->callKeepingActiveTags($callback);
 
-        if ($condition($value)) {
+        if ($this->callKeepingActiveTags(static fn () => $condition($value))) {
             $this->lastWrittenSize = null;
-            $this->put($key, $value, $ttl instanceof \Closure ? $ttl($value) : $ttl);
+            $this->put($key, $value, $this->resolveRememberTtl($ttl, $value));
 
             if ($this->costAwareManager !== null && $startTime !== null) {
                 $costMs = (\microtime(true) - $startTime) * 1000;
@@ -2027,11 +2065,13 @@ class SmartCache implements SmartCacheContract, Repository
                         Log::warning("SmartCache optimization failed for {$key}: " . $e->getMessage());
                     }
 
-                    if ($this->config->get('smart-cache.fallback.enabled', true)) {
-                        continue;
+                    // Once encryption has matched, a fallback would store the
+                    // protected value without encryption.
+                    if ($strategy instanceof EncryptionStrategy || !$this->config->get('smart-cache.fallback.enabled', true)) {
+                        throw $e;
                     }
 
-                    throw $e;
+                    continue;
                 }
 
                 // Sizes cost a serialize() each, so only measure them for a
@@ -2148,14 +2188,15 @@ class SmartCache implements SmartCacheContract, Repository
                         // The entry first, right after the read that confirmed it is
                         // broken, so a writer storing a new value meanwhile is not
                         // undone by the slower cleanup below.
-                        $this->cache->forget($key);
+                        if (!$this->cache->forget($key) && $this->storeRepository()->has($key)) {
+                            return static::sentinel();
+                        }
 
                         // If the wrapper points at chunk keys, drop them too so we do not
                         // leak orphan chunks into the underlying store.
                         $chunkKeys = static::chunkKeysOf($value);
                         if ($chunkKeys !== []) {
-                            $this->forgetChunkKeys($chunkKeys);
-                            $this->updateChunkRegistry($key, [], $chunkKeys);
+                            $this->updateChunkRegistry($key, [], $this->forgetChunkKeys($chunkKeys));
                         }
 
                         $this->storeRepository()->forget("_sc_meta:{$key}");
@@ -2269,24 +2310,8 @@ class SmartCache implements SmartCacheContract, Repository
             return;
         }
 
-        $added = $this->managedKeysAdded;
-        $removed = $this->managedKeysRemoved;
-
-        $this->withMetadataLock('managed_keys', function () use ($added, $removed): void {
-            $merged = $this->readStoredManagedKeys();
-
-            foreach ($added as $key => $flag) {
-                $merged[$key] = true;
-            }
-
-            foreach ($removed as $key => $flag) {
-                unset($merged[$key]);
-            }
-
-            $maxTracked = (int) $this->config->get('smart-cache.managed_keys.max_tracked', 0);
-            if ($maxTracked > 0 && \count($merged) > $maxTracked) {
-                $merged = \array_slice($merged, \count($merged) - $maxTracked, null, true);
-            }
+        $this->withMetadataLock('managed_keys', function (): void {
+            $merged = $this->readMergedManagedKeys();
 
             if ($merged === []) {
                 $this->storeRepository()->forget('_sc_managed_keys');
@@ -2302,6 +2327,36 @@ class SmartCache implements SmartCacheContract, Repository
         $this->managedKeysRemoved = [];
         $this->managedKeysDirty = false;
         $this->managedKeysChangeCount = 0;
+    }
+
+    /**
+     * Apply pending changes to the shared index without having to persist
+     * them just to scan it. Only persistManagedKeys() consumes the changes.
+     */
+    private function readMergedManagedKeys(): array
+    {
+        $merged = $this->readStoredManagedKeys();
+        // A lower cap applies when tracking changes. A read or clear must
+        // still see the full index left by a worker with a higher cap.
+        if ($this->managedKeysAdded === [] && $this->managedKeysRemoved === []) {
+            return $merged;
+        }
+
+        foreach ($this->managedKeysAdded as $key => $flag) {
+            $merged[$key] = true;
+        }
+        foreach ($this->managedKeysRemoved as $key => $flag) {
+            unset($merged[$key]);
+        }
+
+        $maxTracked = (int) $this->config->get('smart-cache.managed_keys.max_tracked', 0);
+        // Reasserting an existing key alone does not change the index size.
+        // As on persistence, only enforce the cap when the index is dirty.
+        if ($this->managedKeysDirty && $maxTracked > 0 && \count($merged) > $maxTracked) {
+            $merged = \array_slice($merged, -$maxTracked, null, true);
+        }
+
+        return $merged;
     }
 
     /**
@@ -2493,10 +2548,7 @@ class SmartCache implements SmartCacheContract, Repository
      */
     protected function loadManagedKeys(): void
     {
-        // Converted from the stored indexed array to a map for O(1) lookups
-        $this->managedKeys = $this->readStoredManagedKeys();
-        $this->managedKeysAdded = [];
-        $this->managedKeysRemoved = [];
+        $this->managedKeys = $this->readMergedManagedKeys();
     }
 
     /**
@@ -2506,7 +2558,10 @@ class SmartCache implements SmartCacheContract, Repository
      */
     public function getManagedKeys(): array
     {
-        $this->ensureManagedKeysLoaded();
+        // Pattern and model invalidation must also see keys tracked by other
+        // workers since our last write. Ordinary writes still load only once.
+        $this->loadManagedKeys();
+        $this->managedKeysLoaded = true;
 
         return \array_keys($this->managedKeys);
     }
@@ -2709,10 +2764,10 @@ class SmartCache implements SmartCacheContract, Repository
             false,
             fn (): bool => (bool) $this->cache->put($key, $optimizedValue, $totalTtl)
         );
-        $now = $this->currentTimestamp();
-        $this->storeRepository()->put($metaKey, ['stored_at' => $now, 'created_at' => $now, 'fresh_ttl' => $freshTtl], $totalTtl);
-
         if ($stored) {
+            // A rejected refresh leaves the previous entry stale for retry.
+            $now = $this->currentTimestamp();
+            $this->storeRepository()->put($metaKey, ['stored_at' => $now, 'created_at' => $now, 'fresh_ttl' => $freshTtl], $totalTtl);
             $this->dispatchWrite($key, $value, $totalTtl, []);
         }
 
@@ -2851,12 +2906,25 @@ class SmartCache implements SmartCacheContract, Repository
      */
     public function refreshAsync(string $key, callable|string $callback, ?int $ttl = null, ?string $queue = null): void
     {
+        $this->dispatchRefresh($key, $callback, $ttl, $queue);
+    }
+
+    private function dispatchRefresh(
+        string $key,
+        callable|string $callback,
+        ?int $ttl,
+        ?string $queue,
+        ?array $staleWindow = null
+    ): void
+    {
         // The queue worker has no active namespace, so the job carries it along.
         $this->markActiveTagsUsed();
         $tags = $this->scopedTags ? $this->takeActiveTags($this->applyNamespace($key)) : $this->activeTags;
         // It also carries the store, so store('redis')->refreshAsync() refreshes
         // the redis entry rather than the default store's.
-        $job = new BackgroundCacheRefreshJob($key, $callback, $ttl, $tags, $this->activeNamespace, $this->storeName);
+        $job = new BackgroundCacheRefreshJob(
+            $key, $callback, $ttl, $tags, $this->activeNamespace, $this->storeName, $staleWindow
+        );
 
         if ($queue !== null) {
             $job->onQueue($queue);
@@ -2903,15 +2971,28 @@ class SmartCache implements SmartCacheContract, Repository
                     // Restart the freshness window first so the requests that arrive
                     // before the job finishes keep serving stale instead of each
                     // queueing another refresh job.
-                    $this->storeRepository()->put("_sc_meta:{$namespacedKey}", ['created_at' => $now, 'stored_at' => $now], $staleTtl);
+                    // A timestamp alone cannot distinguish two attempts in the
+                    // same second. Only the job that owns this window can undo it.
+                    $refreshId = \bin2hex(\random_bytes(8));
+                    $metaKey = "_sc_meta:{$namespacedKey}";
+                    $this->storeRepository()->put($metaKey, [
+                        'created_at' => $now,
+                        'stored_at' => $now,
+                        'refresh_id' => $refreshId,
+                    ], $staleTtl);
 
                     // Value is stale, queue background refresh
                     try {
-                        $this->refreshAsync($key, $callback, $staleTtl, $queue);
+                        $this->dispatchRefresh($key, $callback, $staleTtl, $queue, [
+                            'refresh_id' => $refreshId,
+                            'created_at' => (int) $metadata['created_at'],
+                            'stored_at' => (int) ($metadata['stored_at'] ?? $metadata['created_at']),
+                        ]);
                     } catch (\Throwable $e) {
-                        // Nothing was queued: put the stale timestamp back so the
-                        // next request retries instead of waiting out $ttl.
-                        $this->storeRepository()->put("_sc_meta:{$namespacedKey}", $metadata, $staleTtl);
+                        // Dispatch failed or an inline job threw.
+                        if (($this->storeRepository()->get($metaKey)['refresh_id'] ?? null) === $refreshId) {
+                            $this->storeRepository()->put($metaKey, $metadata, $staleTtl);
+                        }
 
                         throw $e;
                     }
@@ -2924,10 +3005,11 @@ class SmartCache implements SmartCacheContract, Repository
         $freshValue = $this->callKeepingActiveTags(
             fn () => \is_callable($callback) ? $callback() : $this->resolveCallback($callback)
         );
-        $this->put($key, $freshValue, $staleTtl);
-        $namespacedKey = $this->applyNamespace((string) $key);
-        $now = $this->currentTimestamp();
-        $this->storeRepository()->put("_sc_meta:{$namespacedKey}", ['created_at' => $now, 'stored_at' => $now], $staleTtl);
+        if ($this->put($key, $freshValue, $staleTtl)) {
+            $namespacedKey = $this->applyNamespace((string) $key);
+            $now = $this->currentTimestamp();
+            $this->storeRepository()->put("_sc_meta:{$namespacedKey}", ['created_at' => $now, 'stored_at' => $now], $staleTtl);
+        }
 
         return $freshValue;
     }
@@ -3091,21 +3173,29 @@ class SmartCache implements SmartCacheContract, Repository
     }
 
     /**
-     * Run a value callback so that cache calls inside it cannot use up the
-     * active tags, which belong to the key the value is written to (scoped
-     * tags only; otherwise tags behave as in 1.14).
-     *
-     * @param \Closure $callback
-     * @return mixed
+     * Resolve a callback TTL with the same tag scope as the value callback.
      */
-    private function callKeepingActiveTags(\Closure $callback): mixed
+    private function resolveRememberTtl(mixed $ttl, mixed $value): mixed
     {
-        if (!$this->scopedTags) {
+        return $ttl instanceof \Closure
+            ? $this->callKeepingActiveTags(static fn () => $ttl($value))
+            : $ttl;
+    }
+
+    /**
+     * Nested cache calls must neither inherit nor consume the outer tags.
+     * Closure defaults always run in isolation. For remember callbacks this
+     * is opt-in to preserve the original unscoped tag behavior.
+     */
+    private function callKeepingActiveTags(\Closure $callback, bool $scopedOnly = true): mixed
+    {
+        if ($scopedOnly && !$this->scopedTags) {
             return $callback();
         }
 
         $tags = $this->activeTags;
         $scope = $this->activeTagsScope;
+        $this->clearActiveTags();
 
         try {
             return $callback();
@@ -3148,7 +3238,8 @@ class SmartCache implements SmartCacheContract, Repository
         $this->markActiveTagsUsed();
         $tags = \is_array($tags) ? $tags : [$tags];
 
-        $this->batchManagedKeyChanges(function () use ($tags, $source): void {
+        return $this->batchManagedKeyChanges(function () use ($tags, $source): bool {
+            $success = true;
             foreach ($tags as $tag) {
                 $tag = static::normalizeKey($tag);
 
@@ -3157,24 +3248,30 @@ class SmartCache implements SmartCacheContract, Repository
                 // to be deleted below.
                 $tagKeys = $this->readTagKeys($tag);
                 $flushed = 0;
+                $removed = [];
 
                 foreach ($tagKeys as $key) {
-                    // Use forget method which handles both regular and optimized cache cleanup.
-                    // We don't care about the return value - if the key doesn't exist, that's fine.
-                    if ($this->storeRepository()->has($key)) {
+                    $existed = $this->storeRepository()->has($key);
+                    if (!$this->forgetStoredKey((string) $key) && $this->storeRepository()->has($key)) {
+                        // Keep a live entry tagged so the next flush can retry it.
+                        $success = false;
+                        continue;
+                    }
+
+                    $removed[] = $key;
+                    if ($existed) {
                         $flushed++;
                     }
-                    $this->forgetStoredKey((string) $key);
                 }
 
                 // Remove the flushed keys from the tag rather than deleting the whole
                 // entry, so a key another process tagged meanwhile stays tagged.
-                $this->mutateTagKeys($tag, static fn (array $keys): array => \array_values(\array_diff($keys, $tagKeys)));
+                $this->mutateTagKeys($tag, static fn (array $keys): array => \array_values(\array_diff($keys, $removed)));
                 $this->dispatchTagFlushed($tag, $flushed, $source);
             }
-        });
 
-        return true; // Always return true since we handle missing keys gracefully
+            return $success;
+        });
     }
 
     /**
@@ -3240,8 +3337,6 @@ class SmartCache implements SmartCacheContract, Repository
         // namespace's keys that other processes tracked since this one loaded
         // its copy are flushed too.
         $this->persistManagedKeys();
-        $this->loadManagedKeys();
-        $this->managedKeysLoaded = true;
 
         return $this->batchManagedKeyChanges(function () use ($prefix): int {
             $flushed = 0;
@@ -3960,13 +4055,14 @@ class SmartCache implements SmartCacheContract, Repository
         $value = $this->callKeepingActiveTags($callback);
         $delta = \microtime(true) - $startedAt;
 
-        $this->put($key, $value, $ttl);
-        $now = $this->currentTimestamp();
-        $this->storeRepository()->put(
-            "_sc_meta:{$namespacedKey}",
-            ['created_at' => $now, 'stored_at' => $now, 'delta' => \round($delta, 6)],
-            $ttl
-        );
+        if ($this->put($key, $value, $ttl)) {
+            $now = $this->currentTimestamp();
+            $this->storeRepository()->put(
+                "_sc_meta:{$namespacedKey}",
+                ['created_at' => $now, 'stored_at' => $now, 'delta' => \round($delta, 6)],
+                $ttl
+            );
+        }
 
         return $value;
     }
@@ -4028,7 +4124,7 @@ class SmartCache implements SmartCacheContract, Repository
             $startTime = $this->costAwareManager !== null ? \microtime(true) : null;
             $value = $this->callKeepingActiveTags($callback);
             $this->lastWrittenSize = null;
-            $this->put($key, $value, $ttl instanceof \Closure ? $ttl($value) : $ttl);
+            $this->put($key, $value, $this->resolveRememberTtl($ttl, $value));
 
             if ($this->costAwareManager !== null && $startTime !== null) {
                 $costMs = (\microtime(true) - $startTime) * 1000;

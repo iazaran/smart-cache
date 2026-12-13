@@ -162,7 +162,7 @@ On Laravel 12.9+, set `memo.native = true` to share one memo layer per store wit
 ],
 ```
 
-Matching values are always encrypted with your application key, whatever their size.
+Matching values are encrypted with your application key, whatever their size. Since 1.17.2, if encryption fails, the write throws and leaves the previous entry intact even when optimization fallback is enabled.
 
 ### Observability
 
