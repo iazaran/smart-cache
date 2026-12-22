@@ -2318,11 +2318,14 @@ class SmartCache implements SmartCacheContract, Repository
 
             if ($this->managedKeysChangeCount >= $this->managedKeysPersistThreshold) {
                 $this->persistManagedKeys();
+                // The value is not stored yet, so another process can still
+                // unlist the key. Check it again at the next persist.
+                $this->managedKeysAdded[$key] = true;
             }
         } else {
             // Already listed in the copy loaded here, but another process may
-            // have removed it from the stored index since. Re-assert it at the
-            // next persist; this alone does not make the index dirty.
+            // have removed it from the stored index since. The next persist
+            // checks that and only writes the index if the key is missing.
             $this->managedKeysAdded[$key] = true;
             unset($this->managedKeysRemoved[$key]);
         }
@@ -2362,13 +2365,30 @@ class SmartCache implements SmartCacheContract, Repository
      * since it was loaded, and those keys would then escape clear(),
      * flushPatterns(), and model invalidation.
      *
+     * Values are not written under that lock, so a key can be stored by one
+     * process while another unlists it. Each side therefore looks at what the
+     * other one writes: a writer stores the value and then checks the index, a
+     * remover updates the index and then checks the value.
+     *
      * @return void
      */
     public function persistManagedKeys(): void
     {
         if (!$this->managedKeysDirty) {
-            return;
+            if ($this->managedKeysAdded === []) {
+                return;
+            }
+
+            if (\array_diff_key($this->managedKeysAdded, $this->readStoredManagedKeys()) === []) {
+                $this->managedKeysAdded = [];
+
+                return;
+            }
+
+            $this->managedKeysDirty = true;
         }
+
+        $removed = $this->managedKeysRemoved;
 
         $this->withMetadataLock('managed_keys', function (): void {
             $merged = $this->readMergedManagedKeys();
@@ -2387,6 +2407,47 @@ class SmartCache implements SmartCacheContract, Repository
         $this->managedKeysRemoved = [];
         $this->managedKeysDirty = false;
         $this->managedKeysChangeCount = 0;
+
+        if ($this->relistStoredKeys($removed)) {
+            $this->persistManagedKeys();
+        }
+    }
+
+    /**
+     * List removed keys again that another process has stored since.
+     *
+     * @param array<string, true> $removed
+     * @return bool Whether any key was listed again
+     */
+    private function relistStoredKeys(array $removed): bool
+    {
+        $store = $this->storeRepository()->getStore();
+        $relisted = false;
+
+        // DynamoDB reads at most 100 keys at once.
+        foreach (\array_chunk(\array_map('strval', \array_keys($removed)), 100) as $keys) {
+            try {
+                $values = $store->many($keys);
+            } catch (\Throwable $e) {
+                // Not every client can read several keys at once on a cluster.
+                $values = [];
+                foreach ($keys as $key) {
+                    $values[$key] = $store->get($key);
+                }
+            }
+
+            foreach ($values as $key => $value) {
+                if ($value !== null) {
+                    $this->managedKeys[$key] = true;
+                    $this->managedKeysAdded[$key] = true;
+                    unset($this->managedKeysRemoved[$key]);
+                    $this->managedKeysDirty = true;
+                    $relisted = true;
+                }
+            }
+        }
+
+        return $relisted;
     }
 
     /**
@@ -2619,7 +2680,9 @@ class SmartCache implements SmartCacheContract, Repository
     public function getManagedKeys(): array
     {
         // Pattern and model invalidation must also see keys tracked by other
-        // workers since our last write. Ordinary writes still load only once.
+        // workers since our last write, including keys removed here and stored
+        // again elsewhere. Ordinary writes still load only once.
+        $this->relistStoredKeys($this->managedKeysRemoved);
         $this->loadManagedKeys();
         $this->managedKeysLoaded = true;
 

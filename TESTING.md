@@ -26,7 +26,7 @@ composer test
 vendor/bin/phpunit
 ```
 
-The 1.17.3 suite contains 790 tests. On PHP 8.4 with the locked Laravel 13 dependencies and igbinary enabled, it runs 2,868 assertions with 2 skips. Counts vary with Laravel and installed extensions.
+The 1.17.3 suite contains 795 tests. On PHP 8.4 with the locked Laravel 13 dependencies and igbinary enabled, it runs 2,881 assertions with 2 skips. Counts vary with Laravel and installed extensions.
 
 PHPUnit 9 on Laravel 8 and 9 warns about newer options in `phpunit.xml`. To run the same tests with the package bootstrap and skip the incompatible XML settings, use `vendor/bin/phpunit --no-configuration --bootstrap tests/bootstrap.php tests`.
 

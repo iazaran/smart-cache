@@ -11,6 +11,7 @@ A small patch. The `SmartCache` contract, the config, and the stored formats are
 
 ### Fixed
 - **Self-healing.** A chunk read that failed because the store was briefly unreachable, such as a Redis timeout, counted as corruption and deleted the healthy entry. Values stored with `put()` or `forever()` were lost. If every chunk is still there, the entry is now restored again. If the store still does not answer, the read is a miss and the entry is kept. Entries with a missing or invalid chunk are still evicted.
+- **Invalidation across workers.** A key could drop out of the managed-key index while its value was live, when one process removed it as another stored it again. `flushPatterns()`, `invalidateModel()` and `clearManaged()` then missed it, and it stayed stale until its TTL. Writers now check the index after storing, and removers check the store after updating the index. A request that only rewrites known keys reads the index once more at its end. Stores with eventually consistent reads, such as DynamoDB, or metadata locks that are disabled or time out, can still miss a key in rare cases.
 - **Counters on encrypted keys.** On the array and file stores, `increment()` and `decrement()` replaced a number stored by the encryption strategy with a wrong, unencrypted one. They now return `false` and keep the value, as on Redis and database.
 
 ### Security
