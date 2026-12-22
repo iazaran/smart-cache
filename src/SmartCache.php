@@ -1557,6 +1557,11 @@ class SmartCache implements SmartCacheContract, Repository
     {
         $key = $this->applyNamespace(static::normalizeKey($key));
         $this->bindActiveTags($key);
+
+        if ($this->holdsEncryptedValue($key)) {
+            return false;
+        }
+
         $result = $this->cache->increment($key, $value);
 
         if ($result !== false) {
@@ -1577,6 +1582,11 @@ class SmartCache implements SmartCacheContract, Repository
     {
         $key = $this->applyNamespace(static::normalizeKey($key));
         $this->bindActiveTags($key);
+
+        if ($this->holdsEncryptedValue($key)) {
+            return false;
+        }
+
         $result = $this->cache->decrement($key, $value);
 
         if ($result !== false) {
@@ -1584,6 +1594,26 @@ class SmartCache implements SmartCacheContract, Repository
         }
 
         return $result;
+    }
+
+    /**
+     * Whether a counter operation would hit an encrypted value.
+     *
+     * The array and file stores would count from the encrypted wrapper and
+     * replace it with a wrong, unencrypted number; other stores refuse.
+     *
+     * @param string $key
+     * @return bool
+     */
+    private function holdsEncryptedValue(string $key): bool
+    {
+        if (!isset($this->strategies['encryption'])) {
+            return false;
+        }
+
+        $raw = $this->storeRepository()->get($key);
+
+        return \is_array($raw) && ($raw['_sc_encrypted'] ?? null) === true;
     }
 
     /**
@@ -2184,6 +2214,17 @@ class SmartCache implements SmartCacheContract, Repository
                 // Self-Healing: evict the corrupted entry so the next remember()
                 // call transparently regenerates the data instead of serving garbage.
                 if ($this->selfHealingEnabled) {
+                    // Reading a chunk may also just have failed (a timeout, a dropped
+                    // connection). With every chunk still there, restore again; while
+                    // the store does not answer it is a miss, not a broken entry.
+                    try {
+                        if ($rereads > 0 && $this->hasAllChunks($value)) {
+                            return $this->restoreValue($value, $key, $rereads - 1);
+                        }
+                    } catch (\Throwable $readError) {
+                        return static::sentinel();
+                    }
+
                     try {
                         // The entry first, right after the read that confirmed it is
                         // broken, so a writer storing a new value meanwhile is not
@@ -2229,6 +2270,25 @@ class SmartCache implements SmartCacheContract, Repository
 
         // Unwrap null marker (stored by wrapNullValue in put/forever/add)
         return static::unwrapNullValue($restoredValue);
+    }
+
+    /**
+     * Whether the value is a chunked entry with every chunk still stored.
+     *
+     * @param mixed $value
+     * @return bool
+     */
+    private function hasAllChunks(mixed $value): bool
+    {
+        $chunkKeys = static::chunkKeysOf($value);
+
+        foreach ($chunkKeys as $chunkKey) {
+            if (!\is_array($this->storeRepository()->get($chunkKey))) {
+                return false;
+            }
+        }
+
+        return $chunkKeys !== [];
     }
 
     /**
