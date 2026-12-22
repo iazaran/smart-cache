@@ -1557,6 +1557,11 @@ class SmartCache implements SmartCacheContract, Repository
     {
         $key = $this->applyNamespace(static::normalizeKey($key));
         $this->bindActiveTags($key);
+
+        if ($this->holdsEncryptedValue($key)) {
+            return false;
+        }
+
         $result = $this->cache->increment($key, $value);
 
         if ($result !== false) {
@@ -1577,6 +1582,11 @@ class SmartCache implements SmartCacheContract, Repository
     {
         $key = $this->applyNamespace(static::normalizeKey($key));
         $this->bindActiveTags($key);
+
+        if ($this->holdsEncryptedValue($key)) {
+            return false;
+        }
+
         $result = $this->cache->decrement($key, $value);
 
         if ($result !== false) {
@@ -1584,6 +1594,26 @@ class SmartCache implements SmartCacheContract, Repository
         }
 
         return $result;
+    }
+
+    /**
+     * Whether a counter operation would hit an encrypted value.
+     *
+     * The array and file stores would count from the encrypted wrapper and
+     * replace it with a wrong, unencrypted number; other stores refuse.
+     *
+     * @param string $key
+     * @return bool
+     */
+    private function holdsEncryptedValue(string $key): bool
+    {
+        if (!isset($this->strategies['encryption'])) {
+            return false;
+        }
+
+        $raw = $this->storeRepository()->get($key);
+
+        return \is_array($raw) && ($raw['_sc_encrypted'] ?? null) === true;
     }
 
     /**
@@ -2184,6 +2214,17 @@ class SmartCache implements SmartCacheContract, Repository
                 // Self-Healing: evict the corrupted entry so the next remember()
                 // call transparently regenerates the data instead of serving garbage.
                 if ($this->selfHealingEnabled) {
+                    // Reading a chunk may also just have failed (a timeout, a dropped
+                    // connection). With every chunk still there, restore again; while
+                    // the store does not answer it is a miss, not a broken entry.
+                    try {
+                        if ($rereads > 0 && $this->hasAllChunks($value)) {
+                            return $this->restoreValue($value, $key, $rereads - 1);
+                        }
+                    } catch (\Throwable $readError) {
+                        return static::sentinel();
+                    }
+
                     try {
                         // The entry first, right after the read that confirmed it is
                         // broken, so a writer storing a new value meanwhile is not
@@ -2232,6 +2273,25 @@ class SmartCache implements SmartCacheContract, Repository
     }
 
     /**
+     * Whether the value is a chunked entry with every chunk still stored.
+     *
+     * @param mixed $value
+     * @return bool
+     */
+    private function hasAllChunks(mixed $value): bool
+    {
+        $chunkKeys = static::chunkKeysOf($value);
+
+        foreach ($chunkKeys as $chunkKey) {
+            if (!\is_array($this->storeRepository()->get($chunkKey))) {
+                return false;
+            }
+        }
+
+        return $chunkKeys !== [];
+    }
+
+    /**
      * Track a key that has been optimized.
      *
      * @param string $key
@@ -2258,11 +2318,14 @@ class SmartCache implements SmartCacheContract, Repository
 
             if ($this->managedKeysChangeCount >= $this->managedKeysPersistThreshold) {
                 $this->persistManagedKeys();
+                // The value is not stored yet, so another process can still
+                // unlist the key. Check it again at the next persist.
+                $this->managedKeysAdded[$key] = true;
             }
         } else {
             // Already listed in the copy loaded here, but another process may
-            // have removed it from the stored index since. Re-assert it at the
-            // next persist; this alone does not make the index dirty.
+            // have removed it from the stored index since. The next persist
+            // checks that and only writes the index if the key is missing.
             $this->managedKeysAdded[$key] = true;
             unset($this->managedKeysRemoved[$key]);
         }
@@ -2302,13 +2365,30 @@ class SmartCache implements SmartCacheContract, Repository
      * since it was loaded, and those keys would then escape clear(),
      * flushPatterns(), and model invalidation.
      *
+     * Values are not written under that lock, so a key can be stored by one
+     * process while another unlists it. Each side therefore looks at what the
+     * other one writes: a writer stores the value and then checks the index, a
+     * remover updates the index and then checks the value.
+     *
      * @return void
      */
     public function persistManagedKeys(): void
     {
         if (!$this->managedKeysDirty) {
-            return;
+            if ($this->managedKeysAdded === []) {
+                return;
+            }
+
+            if (\array_diff_key($this->managedKeysAdded, $this->readStoredManagedKeys()) === []) {
+                $this->managedKeysAdded = [];
+
+                return;
+            }
+
+            $this->managedKeysDirty = true;
         }
+
+        $removed = $this->managedKeysRemoved;
 
         $this->withMetadataLock('managed_keys', function (): void {
             $merged = $this->readMergedManagedKeys();
@@ -2327,6 +2407,47 @@ class SmartCache implements SmartCacheContract, Repository
         $this->managedKeysRemoved = [];
         $this->managedKeysDirty = false;
         $this->managedKeysChangeCount = 0;
+
+        if ($this->relistStoredKeys($removed)) {
+            $this->persistManagedKeys();
+        }
+    }
+
+    /**
+     * List removed keys again that another process has stored since.
+     *
+     * @param array<string, true> $removed
+     * @return bool Whether any key was listed again
+     */
+    private function relistStoredKeys(array $removed): bool
+    {
+        $store = $this->storeRepository()->getStore();
+        $relisted = false;
+
+        // DynamoDB reads at most 100 keys at once.
+        foreach (\array_chunk(\array_map('strval', \array_keys($removed)), 100) as $keys) {
+            try {
+                $values = $store->many($keys);
+            } catch (\Throwable $e) {
+                // Not every client can read several keys at once on a cluster.
+                $values = [];
+                foreach ($keys as $key) {
+                    $values[$key] = $store->get($key);
+                }
+            }
+
+            foreach ($values as $key => $value) {
+                if ($value !== null) {
+                    $this->managedKeys[$key] = true;
+                    $this->managedKeysAdded[$key] = true;
+                    unset($this->managedKeysRemoved[$key]);
+                    $this->managedKeysDirty = true;
+                    $relisted = true;
+                }
+            }
+        }
+
+        return $relisted;
     }
 
     /**
@@ -2559,7 +2680,9 @@ class SmartCache implements SmartCacheContract, Repository
     public function getManagedKeys(): array
     {
         // Pattern and model invalidation must also see keys tracked by other
-        // workers since our last write. Ordinary writes still load only once.
+        // workers since our last write, including keys removed here and stored
+        // again elsewhere. Ordinary writes still load only once.
+        $this->relistStoredKeys($this->managedKeysRemoved);
         $this->loadManagedKeys();
         $this->managedKeysLoaded = true;
 

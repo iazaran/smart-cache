@@ -934,6 +934,10 @@
                     </div>
 
                     <div class="alert alert-success">
+                        <strong>New in 1.17.3</strong> A brief store failure while reading a chunk no longer deletes the entry, pattern and model invalidation no longer miss keys that several processes write at once, and <code>increment()</code> no longer overwrites an encrypted number on the array and file stores. See the <a href="https://github.com/iazaran/smart-cache/blob/main/CHANGELOG.md" target="_blank" rel="noopener">CHANGELOG</a>.
+                    </div>
+
+                    <div class="alert alert-success">
                         <strong>New in 1.17.2</strong> Encrypted writes stop if encryption fails. This patch also fixes stale reads after duplicate writes, invalidation across workers, scoped tags, rejected refreshes and chunk cleanup. See the <a href="https://github.com/iazaran/smart-cache/blob/main/CHANGELOG.md" target="_blank" rel="noopener">upgrade notes</a> for encryption and dependency updates.
                     </div>
 

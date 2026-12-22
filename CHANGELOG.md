@@ -5,6 +5,18 @@ All notable changes to the `iazaran/smart-cache` package will be documented in t
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.17.3] - 2026-12-22
+
+A small patch. The `SmartCache` contract, the config, and the stored formats are unchanged.
+
+### Fixed
+- **Self-healing.** A chunk read that failed because the store was briefly unreachable, such as a Redis timeout, counted as corruption and deleted the healthy entry. Values stored with `put()` or `forever()` were lost. If every chunk is still there, the entry is now restored again. If the store still does not answer, the read is a miss and the entry is kept. Entries with a missing or invalid chunk are still evicted.
+- **Invalidation across workers.** A key could drop out of the managed-key index while its value was live, when one process removed it as another stored it again. `flushPatterns()`, `invalidateModel()` and `clearManaged()` then missed it, and it stayed stale until its TTL. Writers now check the index after storing, and removers check the store after updating the index. A request that only rewrites known keys reads the index once more at its end. Stores with eventually consistent reads, such as DynamoDB, or metadata locks that are disabled or time out, can still miss a key in rare cases.
+- **Counters on encrypted keys.** On the array and file stores, `increment()` and `decrement()` replaced a number stored by the encryption strategy with a wrong, unencrypted one. They now return `false` and keep the value, as on Redis and database.
+
+### Security
+- **Composer dependencies.** Updated the repository lockfile for new advisories in Guzzle, CommonMark and Symfony. Composer uses the application's own lockfile, so run `composer audit --locked` there too.
+
 ## [1.17.2] - 2026-12-13
 
 This patch keeps the SmartCache contract, configuration defaults and cached value formats unchanged. Versions 1.17.1 and 1.17.2 can read each other's entries and process each other's queued refreshes.
@@ -529,6 +541,7 @@ This release answers three community requests (tag-driven flushing of chunked da
 ### Added
 - Initial package scaffolding and base logic commit.
 
+[1.17.3]: https://github.com/iazaran/smart-cache/compare/1.17.2...1.17.3
 [1.17.2]: https://github.com/iazaran/smart-cache/compare/1.17.1...1.17.2
 [1.17.1]: https://github.com/iazaran/smart-cache/compare/1.17.0...1.17.1
 [1.17.0]: https://github.com/iazaran/smart-cache/compare/1.16.0...1.17.0
